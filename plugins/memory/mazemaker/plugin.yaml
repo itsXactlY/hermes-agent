@@ -1,0 +1,10 @@
+name: mazemaker
+version: 2.0.0
+description: "Mazemaker — persistent semantic memory with graph traversal, dream consolidation, AFE, DAE, and 7-phase consolidation. Routes through wonderland's MCP endpoint (default http://127.0.0.1:8765/mcp); the wonderland pod handles encryption-at-rest, tier gating, and federation."
+pip_dependencies:
+  - "httpx>=0.27"
+requires_env: []
+hooks:
+  - prefetch          # pre-LLM auto-recall  (recall_multi + graph expansion)
+  - sync_turn         # post-LLM auto-save
+  - on_session_end    # end-of-session fact-extraction trigger (dream nudge)
