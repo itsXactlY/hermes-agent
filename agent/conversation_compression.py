@@ -425,10 +425,14 @@ def compress_context(
             except Exception as _rel_err:
                 logger.debug("compression lock release failed: %s", _rel_err)
 
-    # Notify external memory provider before compression discards context
+    # Notify external memory provider before compression discards context.
+    # on_pre_compress archives everything to neural memory losslessly so
+    # nothing is lost when context compresses.  The return value is the
+    # provider's confirmation text — inject it so the model knows archiving ran.
+    _neural_archive_note = ""
     if agent._memory_manager:
         try:
-            agent._memory_manager.on_pre_compress(messages)
+            _neural_archive_note = agent._memory_manager.on_pre_compress(messages) or ""
         except Exception:
             pass
 
@@ -491,6 +495,12 @@ def compress_context(
                 )
 
     todo_snapshot = agent._todo_store.format_for_injection()
+
+    # If neural memory archived turns, inject the confirmation as a system
+    # note so the model knows context was preserved and can be retrieved.
+    if _neural_archive_note:
+        compressed.append({"role": "system", "content": _neural_archive_note})
+
     if todo_snapshot:
         compressed.append({"role": "user", "content": todo_snapshot})
 
