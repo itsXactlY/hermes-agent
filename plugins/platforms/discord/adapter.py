@@ -30,6 +30,15 @@ _DISCORD_COMMAND_SYNC_STATE_SUBDIR = "gateway"
 _DISCORD_COMMAND_SYNC_STATE_FILENAME = "discord_command_sync_state.json"
 _DISCORD_COMMAND_SYNC_MUTATION_INTERVAL_SECONDS = 4.5
 _DISCORD_COMMAND_SYNC_MAX_RATE_LIMIT_SLEEP_SECONDS = 30.0
+# Discord enforces a hard cap of 100 global application (slash) commands per
+# app. Hitting it returns HTTP 400 / error code 30032 — and historically a
+# single bad upsert has torn down the whole gateway because the cap error
+# propagated out of _safe_sync_slash_commands. The mutation layer below now
+# catches that specific error and converts it to a soft skip, so the cap is
+# a degraded sync, NEVER a gateway-killing exception.
+_DISCORD_MAX_APP_COMMANDS = 100
+_DISCORD_COMMAND_CAP_ERROR_CODE = 30032
+_DISCORD_COMMAND_CAP_SENTINEL = object()  # mutate() returns this when cap hit
 
 try:
     import discord
@@ -1094,6 +1103,28 @@ class DiscordAdapter(BasePlatformAdapter):
         if interval > 0:
             await asyncio.sleep(interval)
 
+    def _is_discord_command_cap_error(self, exc: Any) -> bool:
+        """True iff ``exc`` is the Discord HTTPException for the 100-command cap.
+
+        Discord rejects the whole batch with HTTP 400 / error code 30032 when
+        an app already has the maximum number of global application commands.
+        We surface this as a soft failure inside the sync — never let one bad
+        upsert take the gateway down with it.
+
+        Detection is by ``exc.code`` (preferred — set by discord.py on the
+        HTTPException it raises) with a fallback to status + message text so
+        the check still works against discord.py variants that don't expose
+        ``code`` (older forks, mocks, custom transports).
+        """
+        if getattr(exc, "code", None) == _DISCORD_COMMAND_CAP_ERROR_CODE:
+            return True
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status", None) or getattr(response, "status_code", None)
+        if status != 400:
+            return False
+        text = (getattr(exc, "text", "") or str(exc) or "")
+        return "Maximum number of application commands reached" in text
+
     async def _run_post_connect_initialization(self) -> None:
         """Finish non-critical startup work after Discord is connected."""
         if not self._client:
@@ -1149,16 +1180,35 @@ class DiscordAdapter(BasePlatformAdapter):
                     http.max_ratelimit_timeout = previous_ratelimit_timeout
 
             self._record_command_sync_success(app_id, fingerprint, summary)
-            logger.info(
-                "[%s] Safely reconciled %d slash command(s): unchanged=%d updated=%d recreated=%d created=%d deleted=%d",
-                self.name,
-                summary["total"],
-                summary["unchanged"],
-                summary["updated"],
-                summary["recreated"],
-                summary["created"],
-                summary["deleted"],
-            )
+            if summary.get("capped"):
+                logger.warning(
+                    "[%s] Discord slash command sync hit the %d-command cap. "
+                    "kept=%d (unchanged=%d, updated=%d, recreated=%d, "
+                    "created=%d, deleted=%d), skipped=%d. Commands that did "
+                    "not fit stay unavailable via slash until you trim "
+                    "COMMAND_REGISTRY, drop unused plugins, or set "
+                    "discord.command_sync.policy=bulk.",
+                    self.name,
+                    _DISCORD_MAX_APP_COMMANDS,
+                    summary.get("kept", summary["total"]),
+                    summary["unchanged"],
+                    summary["updated"],
+                    summary["recreated"],
+                    summary["created"],
+                    summary["deleted"],
+                    summary.get("skipped", 0),
+                )
+            else:
+                logger.info(
+                    "[%s] Safely reconciled %d slash command(s): unchanged=%d updated=%d recreated=%d created=%d deleted=%d",
+                    self.name,
+                    summary["total"],
+                    summary["unchanged"],
+                    summary["updated"],
+                    summary["recreated"],
+                    summary["created"],
+                    summary["deleted"],
+                )
         except asyncio.TimeoutError:
             logger.warning(
                 "[%s] Slash command sync timed out — Discord rate-limit bucket "
@@ -1274,7 +1324,25 @@ class DiscordAdapter(BasePlatformAdapter):
         }
 
     async def _safe_sync_slash_commands(self) -> Dict[str, int]:
-        """Diff existing global commands and only mutate the commands that changed."""
+        """Diff existing global commands and only mutate the commands that changed.
+
+        Two layers of defense against Discord's hard 100-command cap (HTTP 400,
+        error code 30032):
+
+        1. **Pre-flight trim** — if the locally desired set already exceeds
+           ``_DISCORD_MAX_APP_COMMANDS``, we drop the lowest-priority entries
+           BEFORE issuing any upsert so the API call would never have failed
+           in the first place.
+        2. **Mutation-level swallow** — even if we still hit the cap (race
+           between fetch and upsert, or commands added outside this sync),
+           ``mutate()`` returns ``_DISCORD_COMMAND_CAP_SENTINEL`` instead of
+           raising. The loop counts those as ``skipped`` and continues; the
+           gateway stays alive.
+
+        Returns a summary dict with the standard counters plus ``skipped``
+        (commands we could not upsert because of the cap) and ``capped``
+        (``True`` iff any part of this sync was constrained by the cap).
+        """
         if not self._client:
             return {
                 "total": 0,
@@ -1283,6 +1351,8 @@ class DiscordAdapter(BasePlatformAdapter):
                 "recreated": 0,
                 "created": 0,
                 "deleted": 0,
+                "skipped": 0,
+                "capped": False,
             }
 
         tree = self._client.tree
@@ -1309,21 +1379,64 @@ class DiscordAdapter(BasePlatformAdapter):
         recreated = 0
         created = 0
         deleted = 0
+        skipped = 0
+        capped = False
         http = self._client.http
         mutation_count = 0
 
+        # Pre-flight: if the LOCAL desired set already exceeds Discord's cap,
+        # trim it BEFORE we hit the API. Existing commands are kept first so
+        # edits/unchanged are never lost; the lowest-priority by-name tail is
+        # dropped to fit the cap.
+        if len(desired_payloads) > _DISCORD_MAX_APP_COMMANDS:
+            prioritized = sorted(
+                desired_by_key.items(),
+                key=lambda kv: (0 if kv[0] in existing_by_key else 1, kv[0][1]),
+            )
+            dropped = len(desired_payloads) - _DISCORD_MAX_APP_COMMANDS
+            desired_by_key = dict(prioritized[:_DISCORD_MAX_APP_COMMANDS])
+            capped = True
+            logger.warning(
+                "[%s] Local slash command set has %d commands but Discord caps "
+                "global application commands at %d. Dropping %d lower-priority "
+                "command(s) (alphabetically after existing commands) so the "
+                "sync stays within the cap. To surface them all: remove "
+                "unused plugins, trim COMMAND_REGISTRY, or run with "
+                "discord.command_sync.policy=bulk.",
+                self.name,
+                len(desired_payloads),
+                _DISCORD_MAX_APP_COMMANDS,
+                dropped,
+            )
+
         async def mutate(call, *args):
-            nonlocal mutation_count
+            nonlocal mutation_count, capped
             if mutation_count:
                 await self._sleep_between_command_sync_mutations()
-            result = await call(*args)
+            try:
+                result = await call(*args)
+            except Exception as exc:
+                # Catch broadly because ``discord.HTTPException`` is not a
+                # reliable attribute in every test/mock environment; the
+                # precise cap-error discrimination happens in
+                # ``_is_discord_command_cap_error`` so we don't accidentally
+                # swallow unrelated failures.
+                if self._is_discord_command_cap_error(exc):
+                    # Cap reached mid-sync. The cap is a Discord-side hard
+                    # limit; the correct response is to skip the rest of the
+                    # mutations and keep the gateway alive, NOT to re-raise.
+                    capped = True
+                    return _DISCORD_COMMAND_CAP_SENTINEL
+                raise
             mutation_count += 1
             return result
 
         for key, desired in desired_by_key.items():
             current = existing_by_key.pop(key, None)
             if current is None:
-                await mutate(http.upsert_global_command, app_id, desired)
+                if await mutate(http.upsert_global_command, app_id, desired) is _DISCORD_COMMAND_CAP_SENTINEL:
+                    skipped += 1
+                    continue
                 created += 1
                 continue
 
@@ -1335,25 +1448,36 @@ class DiscordAdapter(BasePlatformAdapter):
                 continue
 
             if self._patchable_app_command_payload(current_existing_payload) == self._patchable_app_command_payload(desired):
-                await mutate(http.delete_global_command, app_id, current.id)
-                await mutate(http.upsert_global_command, app_id, desired)
+                if await mutate(http.delete_global_command, app_id, current.id) is _DISCORD_COMMAND_CAP_SENTINEL:
+                    skipped += 1
+                    continue
+                if await mutate(http.upsert_global_command, app_id, desired) is _DISCORD_COMMAND_CAP_SENTINEL:
+                    skipped += 1
+                    continue
                 recreated += 1
                 continue
 
-            await mutate(http.edit_global_command, app_id, current.id, desired)
+            if await mutate(http.edit_global_command, app_id, current.id, desired) is _DISCORD_COMMAND_CAP_SENTINEL:
+                skipped += 1
+                continue
             updated += 1
 
         for current in existing_by_key.values():
-            await mutate(http.delete_global_command, app_id, current.id)
+            if await mutate(http.delete_global_command, app_id, current.id) is _DISCORD_COMMAND_CAP_SENTINEL:
+                skipped += 1
+                continue
             deleted += 1
 
         return {
             "total": len(desired_payloads),
+            "kept": len(desired_by_key),
             "unchanged": unchanged,
             "updated": updated,
             "recreated": recreated,
             "created": created,
             "deleted": deleted,
+            "skipped": skipped,
+            "capped": capped,
         }
 
     async def _add_reaction(self, message: Any, emoji: str) -> bool:

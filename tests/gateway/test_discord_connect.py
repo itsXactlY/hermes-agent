@@ -446,11 +446,14 @@ async def test_safe_sync_slash_commands_only_mutates_diffs():
 
     assert summary == {
         "total": 3,
+        "kept": 3,
         "unchanged": 1,
         "updated": 1,
         "recreated": 0,
         "created": 1,
         "deleted": 1,
+        "skipped": 0,
+        "capped": False,
     }
     fake_http.edit_global_command.assert_awaited_once_with(999, 12, desired_updated)
     fake_http.upsert_global_command.assert_awaited_once_with(999, desired_created)
@@ -522,11 +525,14 @@ async def test_safe_sync_slash_commands_recreates_metadata_only_diffs():
 
     assert summary == {
         "total": 1,
+        "kept": 1,
         "unchanged": 0,
         "updated": 0,
         "recreated": 1,
         "created": 0,
         "deleted": 0,
+        "skipped": 0,
+        "capped": False,
     }
     fake_http.edit_global_command.assert_not_awaited()
     fake_http.delete_global_command.assert_awaited_once_with(999, 12)
@@ -808,11 +814,14 @@ async def test_safe_sync_reads_permission_attrs_from_existing_command():
     # Without the fix, this would be unchanged=0, recreated=1 (false diff).
     assert summary == {
         "total": 1,
+        "kept": 1,
         "unchanged": 1,
         "updated": 0,
         "recreated": 0,
         "created": 0,
         "deleted": 0,
+        "skipped": 0,
+        "capped": False,
     }
     fake_http.edit_global_command.assert_not_awaited()
     fake_http.delete_global_command.assert_not_awaited()
@@ -905,3 +914,280 @@ async def test_safe_sync_detects_contexts_drift():
     fake_http.edit_global_command.assert_not_awaited()
     fake_http.delete_global_command.assert_awaited_once_with(999, 77)
     fake_http.upsert_global_command.assert_awaited_once_with(999, desired)
+
+
+# ---------------------------------------------------------------------------
+# Discord 100-command cap resilience tests
+# ---------------------------------------------------------------------------
+
+
+def _cap_payload(index: int) -> dict:
+    """Helper: build a minimal command payload named ``cmd_<index>``."""
+    return {
+        "name": f"cmd_{index:03d}",
+        "description": f"Auto-generated test command #{index}",
+        "type": 1,
+        "options": [],
+        "nsfw": False,
+        "dm_permission": True,
+        "default_member_permissions": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_safe_sync_trims_local_set_over_100_pre_flight(monkeypatch):
+    """Regression: when tree.get_commands() returns >100 commands, the
+    pre-flight trim drops the lowest-priority (alphabetically last, non-
+    existing) entries BEFORE issuing any upsert. We never call the API in a
+    state we already know will fail with 30032.
+    """
+    import plugins.platforms.discord.adapter as discord_platform
+
+    monkeypatch.setattr(discord_platform, "_DISCORD_MAX_APP_COMMANDS", 10)
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+
+    class _DesiredCommand:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def to_dict(self, tree):
+            return dict(self._payload)
+
+    desired_payloads = [_cap_payload(i) for i in range(15)]  # 15 > cap of 10
+    desired_cmds = [_DesiredCommand(p) for p in desired_payloads]
+    # Mark the first 8 as already existing on Discord so the trim keeps
+    # them preferentially (existing-first sort key).
+    existing_payloads = desired_payloads[:8]
+    existing_cmds = []
+
+    class _ExistingCommand:
+        def __init__(self, command_id, payload):
+            self.id = command_id
+            self.name = payload["name"]
+            self.type = SimpleNamespace(value=payload["type"])
+            self._payload = payload
+
+        def to_dict(self):
+            return {
+                "id": self.id,
+                "application_id": 999,
+                **self._payload,
+                "name_localizations": {},
+                "description_localizations": {},
+            }
+
+    for idx, payload in enumerate(existing_payloads):
+        existing_cmds.append(_ExistingCommand(idx, payload))
+
+    fake_tree = SimpleNamespace(
+        get_commands=lambda: desired_cmds,
+        fetch_commands=AsyncMock(return_value=existing_cmds),
+    )
+    fake_http = SimpleNamespace(
+        upsert_global_command=AsyncMock(),
+        edit_global_command=AsyncMock(),
+        delete_global_command=AsyncMock(),
+    )
+    adapter._client = SimpleNamespace(
+        tree=fake_tree,
+        http=fake_http,
+        application_id=999,
+        user=SimpleNamespace(id=999),
+    )
+
+    summary = await adapter._safe_sync_slash_commands()
+
+    assert summary["capped"] is True
+    assert summary["total"] == 15
+    assert summary["kept"] == 10
+    # Pre-flight drop happens silently (no API call), so ``skipped`` stays 0;
+    # the proof is that we never invoked the API for dropped commands.
+    assert summary["skipped"] == 0
+    # 8 existing commands are kept (all unchanged — payloads match exactly),
+    # 2 net-new commands are created. The 5 dropped commands (cmd_010..cmd_014)
+    # must NEVER have hit the API.
+    assert summary["unchanged"] == 8
+    assert summary["created"] == 2
+    assert summary["updated"] == 0
+    assert summary["recreated"] == 0
+    assert summary["deleted"] == 0
+    assert fake_http.edit_global_command.await_count == 0
+    assert fake_http.delete_global_command.await_count == 0
+    assert fake_http.upsert_global_command.await_count == 2
+    upserted_names = {
+        call.args[1].get("name") for call in fake_http.upsert_global_command.await_args_list
+    }
+    for dropped_name in ("cmd_010", "cmd_011", "cmd_012", "cmd_013", "cmd_014"):
+        assert dropped_name not in upserted_names, (
+            f"pre-flight trim failed: {dropped_name} was upserted but should "
+            f"have been dropped to stay under the cap"
+        )
+
+
+@pytest.mark.asyncio
+async def test_safe_sync_swallows_30032_cap_error_during_upsert(monkeypatch):
+    """The whole point of the resilience layer: if Discord returns 30032
+    mid-sync (race, fetch/upsert drift, or another process pushed the app
+    to the cap), the gateway must NOT die. The sync converts the error to
+    a soft skip and returns a summary that callers can log and continue.
+    """
+    import plugins.platforms.discord.adapter as discord_platform
+
+    # Build a real discord.HTTPException-ish object with code=30032.
+    class _FakeResponse:
+        status = 400
+        status_code = 400
+
+    class _CapHTTPException(Exception):
+        code = 30032
+        response = _FakeResponse()
+        text = "Maximum number of application commands reached (100)."
+
+        def __str__(self):
+            return self.text
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+
+    class _DesiredCommand:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def to_dict(self, tree):
+            return dict(self._payload)
+
+    # Two desired, none existing → both should attempt upsert; first one
+    # blows up with 30032, second one we let succeed to prove the loop
+    # survives and keeps going.
+    desired = [_DesiredCommand(_cap_payload(1)), _DesiredCommand(_cap_payload(2))]
+
+    fake_tree = SimpleNamespace(
+        get_commands=lambda: desired,
+        fetch_commands=AsyncMock(return_value=[]),
+    )
+
+    call_count = {"n": 0}
+
+    async def flaky_upsert(app_id, payload):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise _CapHTTPException("Maximum number of application commands reached (100).")
+        return {"id": 42, **payload}
+
+    fake_http = SimpleNamespace(
+        upsert_global_command=AsyncMock(side_effect=flaky_upsert),
+        edit_global_command=AsyncMock(),
+        delete_global_command=AsyncMock(),
+    )
+    adapter._client = SimpleNamespace(
+        tree=fake_tree,
+        http=fake_http,
+        application_id=999,
+        user=SimpleNamespace(id=999),
+    )
+
+    # The mutation helper must catch _CapHTTPException, NOT bubble it up —
+    # this is the property under test.
+    summary = await adapter._safe_sync_slash_commands()
+
+    assert summary["capped"] is True
+    assert summary["skipped"] == 1
+    assert summary["created"] == 1
+    assert summary["total"] == 2
+    # Two upserts attempted: first skipped (cap), second created.
+    assert call_count["n"] == 2
+
+
+def test_is_discord_command_cap_error_detects_code_30032():
+    """Unit test for the helper that distinguishes cap errors from generic
+    400s — false positives here would silently swallow unrelated errors.
+    """
+    import plugins.platforms.discord.adapter as discord_platform
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+
+    class _CapErr:
+        code = 30032
+        response = SimpleNamespace(status=400, status_code=400)
+        text = "Maximum number of application commands reached (100)."
+
+    class _Generic400Err:
+        code = 50035
+        response = SimpleNamespace(status=400, status_code=400)
+        text = "Invalid Form Body"
+
+    class _RateLimitErr:
+        code = None
+        response = SimpleNamespace(status=429, status_code=429)
+        text = "Too Many Requests"
+
+    assert adapter._is_discord_command_cap_error(_CapErr()) is True
+    assert adapter._is_discord_command_cap_error(_Generic400Err()) is False
+    assert adapter._is_discord_command_cap_error(_RateLimitErr()) is False
+
+    # Fallback path: no ``code`` attribute but text matches → still detected.
+    class _LegacyCapErr:
+        response = SimpleNamespace(status=400, status_code=400)
+        text = "Maximum number of application commands reached (100)."
+
+    assert adapter._is_discord_command_cap_error(_LegacyCapErr()) is True
+
+
+@pytest.mark.asyncio
+async def test_post_connect_initialization_does_not_kill_gateway_on_30032(tmp_path, monkeypatch):
+    """End-to-end: even when _safe_sync_slash_commands encounters 30032
+    internally, _run_post_connect_initialization must NOT re-raise it.
+    The user's actual incident: a 30032 took down the entire gateway.
+    """
+    import plugins.platforms.discord.adapter as discord_platform
+
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+
+    class _CapHTTPException(Exception):
+        code = 30032
+        response = SimpleNamespace(status=400, status_code=400)
+        text = "Maximum number of application commands reached (100)."
+
+        def __str__(self):
+            return self.text
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+
+    class _DesiredCommand:
+        def to_dict(self, tree):
+            return {
+                "name": "status",
+                "description": "Show Hermes status",
+                "type": 1,
+                "options": [],
+            }
+
+    adapter._client = SimpleNamespace(
+        tree=SimpleNamespace(
+            get_commands=lambda: [_DesiredCommand()],
+            fetch_commands=AsyncMock(return_value=[]),
+        ),
+        application_id=4242,
+        user=SimpleNamespace(id=4242),
+        http=SimpleNamespace(
+            upsert_global_command=AsyncMock(side_effect=_CapHTTPException("cap")),
+            edit_global_command=AsyncMock(),
+            delete_global_command=AsyncMock(),
+            max_ratelimit_timeout=60.0,
+        ),
+    )
+
+    # Must NOT raise — that was the whole point of the resilience layer.
+    await adapter._run_post_connect_initialization()
+
+    # And the sync state must record the success (capped, but successful).
+    state_path = (
+        tmp_path
+        / discord_platform._DISCORD_COMMAND_SYNC_STATE_SUBDIR
+        / discord_platform._DISCORD_COMMAND_SYNC_STATE_FILENAME
+    )
+    state = json.loads(state_path.read_text())
+    entry = state["4242"]
+    assert "last_success_at" in entry
+    summary = entry["summary"]
+    assert summary["capped"] is True
+    assert summary["skipped"] == 1
