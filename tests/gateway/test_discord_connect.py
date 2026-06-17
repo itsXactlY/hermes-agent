@@ -191,3 +191,85 @@ async def test_connect_does_not_wait_for_slash_sync(monkeypatch):
     created["bot"].tree.allow_finish.set()
     await asyncio.sleep(0)
     await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_post_connect_initialization_logs_cap_error_with_distinct_message():
+    """A Discord 30032 cap error during slash sync must NOT propagate and must
+    produce a distinct log line ('cap reached') instead of the generic
+    'Slash command sync failed' that hides the actual cause under a stack trace.
+    """
+    import logging
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+
+    class _CapException(Exception):
+        code = 30032
+        response = SimpleNamespace(status=400, status_code=400)
+        text = "Maximum number of application commands reached (100)."
+
+        def __str__(self):
+            return self.text
+
+    cap_tree = SimpleNamespace(
+        sync=AsyncMock(side_effect=_CapException("Maximum number of application commands reached (100).")),
+    )
+    adapter._client = SimpleNamespace(tree=cap_tree)
+
+    # Capture the warning the sync path would emit.
+    captured = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record):
+            captured.append(record.getMessage())
+
+    cap_logger = logging.getLogger("gateway.platforms.discord")
+    cap_logger.addHandler(_CaptureHandler())
+    prev_level = cap_logger.level
+    cap_logger.setLevel(logging.WARNING)
+    try:
+        # Must not raise — that was the whole point of the fix.
+        await adapter._run_post_connect_initialization()
+    finally:
+        cap_logger.setLevel(prev_level)
+        cap_logger.removeHandler(cap_logger.handlers[-1])
+
+    # Distinct, actionable message — not the generic "sync failed".
+    assert any("cap reached" in msg for msg in captured), (
+        f"expected cap-specific log line, got: {captured!r}"
+    )
+    assert not any("Slash command sync failed" in msg for msg in captured), (
+        f"cap error fell through to generic 'sync failed' branch: {captured!r}"
+    )
+
+
+def test_is_discord_command_cap_error_detects_30032():
+    """Unit test for the helper that distinguishes 30032 cap errors from
+    generic 400s. False positives here would mask unrelated bugs; false
+    negatives would route cap errors through the generic 'sync failed'
+    branch and bury the real cause under a stack trace.
+    """
+    class _CapErr:
+        code = 30032
+        response = SimpleNamespace(status=400, status_code=400)
+        text = "Maximum number of application commands reached (100)."
+
+    class _Generic400Err:
+        code = 50035
+        response = SimpleNamespace(status=400, status_code=400)
+        text = "Invalid Form Body"
+
+    class _RateLimitErr:
+        response = SimpleNamespace(status=429, status_code=429)
+        text = "Too Many Requests"
+
+    assert DiscordAdapter._is_discord_command_cap_error(_CapErr()) is True
+    assert DiscordAdapter._is_discord_command_cap_error(_Generic400Err()) is False
+    assert DiscordAdapter._is_discord_command_cap_error(_RateLimitErr()) is False
+
+    # Fallback path: no ``code`` attr but text matches → still detected.
+    class _LegacyCapErr:
+        response = SimpleNamespace(status=400, status_code=400)
+        text = "Maximum number of application commands reached (100)."
+
+    assert DiscordAdapter._is_discord_command_cap_error(_LegacyCapErr()) is True

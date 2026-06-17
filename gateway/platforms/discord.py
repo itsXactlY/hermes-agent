@@ -713,7 +713,38 @@ class DiscordAdapter(BasePlatformAdapter):
         except asyncio.CancelledError:
             raise
         except Exception as e:  # pragma: no cover - defensive logging
+            # Discord's hard 100-global-command cap is the one known cause of
+            # intermittent sync failures on loaded installs. Surface it as its
+            # own log line so the operator sees the actual reason (and how to
+            # fix it) instead of a generic "sync failed" with a stack trace.
+            if self._is_discord_command_cap_error(e):
+                logger.warning(
+                    "[%s] Discord slash command cap reached (HTTP 30032); "
+                    "sync aborted. Disable unused plugins or trim "
+                    "COMMAND_REGISTRY to free slots before the next reconnect.",
+                    self.name,
+                )
+                return
             logger.warning("[%s] Slash command sync failed: %s", self.name, e, exc_info=True)
+
+    @staticmethod
+    def _is_discord_command_cap_error(exc: Any) -> bool:
+        """True iff ``exc`` is the Discord 100-global-commands cap error.
+
+        Discord rejects the batch with HTTP 400 / error code 30032 when an
+        app already has the maximum number of global application commands.
+        We match on ``exc.code`` (set by discord.py's HTTPException) with a
+        fallback to status + text so the check still works against older
+        discord.py forks / mocked transports.
+        """
+        if getattr(exc, "code", None) == 30032:
+            return True
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status", None) or getattr(response, "status_code", None)
+        if status != 400:
+            return False
+        text = (getattr(exc, "text", "") or str(exc) or "")
+        return "Maximum number of application commands reached" in text
 
     async def _add_reaction(self, message: Any, emoji: str) -> bool:
         """Add an emoji reaction to a Discord message."""
