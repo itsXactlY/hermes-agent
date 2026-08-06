@@ -38,15 +38,15 @@ CHARS_PER_TOKEN = 4.0
 # What fraction of the context window the system prompt may consume.
 # 15% is aggressive but necessary for small-context models (32K-128K).
 # For large-context models (200K+) this still allows 30-40K tokens.
-SYSTEM_PROMPT_FRACTION = 0.15
+SYSTEM_PROMPT_FRACTION = 0.05
 
 # Hard ceiling: never exceed this many tokens for the system prompt,
 # regardless of context window size. Prevents waste on 1M+ models.
-SYSTEM_PROMPT_MAX_TOKENS = 20_000
+SYSTEM_PROMPT_MAX_TOKENS = 8_000
 
 # Minimum budget: even if the model reports a tiny context window,
 # we need at least this much for identity + project context.
-SYSTEM_PROMPT_MIN_TOKENS = 4_000
+SYSTEM_PROMPT_MIN_TOKENS = 3_000
 
 
 class Priority(IntEnum):

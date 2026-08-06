@@ -1893,8 +1893,8 @@ def build_skills_system_prompt(
             _budget = get_current_budget()
             if _budget is not None:
                 _comp = Component.measure("skills_index", result, Priority.SKILLS_INDEX)
-                # Skills index should not consume more than 30% of the budget
-                _max_skills_tokens = int(_budget.system_budget * 0.30)
+                # Skills index should not consume more than 15% of the budget
+                _max_skills_tokens = int(_budget.system_budget * 0.15)
                 if _comp.tokens > _max_skills_tokens and _max_skills_tokens > 200:
                     # Truncate: keep categories but drop descriptions for overflow
                     _max_chars = int(_max_skills_tokens * 4)  # chars ≈ tokens × 4

@@ -241,26 +241,28 @@ def is_deferrable_tool_name(name: str) -> bool:
 
 
 # Core tools that are essential for any session — NEVER deferred.
+# These are the tools the model needs on EVERY turn to do basic work.
+# Everything else goes behind the tool_search bridge (silently waiting).
 _ESSENTIAL_CORE_TOOLS = frozenset({
+    # Execution
     "terminal", "process",
+    # File operations
     "read_file", "write_file", "patch", "search_files",
-    "skills_list", "skill_view", "skill_manage", "skill_search",
-    "web_search", "web_extract",
-    "browser_navigate", "browser_snapshot", "browser_click",
-    "browser_type", "browser_scroll", "browser_back",
-    "browser_press", "browser_vision", "browser_console",
-    "memory", "session_search", "clarify",
-    "todo", "execute_code", "delegate_task", "cronjob",
-    "vision_analyze", "text_to_speech",
-    "read_terminal", "close_terminal", "open_preview",
-    "focus_pane", "react_to_message",
-    "image_generate",
+    # Skills (progressive disclosure via skill_search)
+    "skill_search", "skill_view", "skill_manage",
 })
 
 # Core tools that are domain-specific — silently waiting behind the
 # tool_search bridge. Registered and callable, but schemas not in the
 # system prompt. The model discovers them via tool_search when needed.
 _DEFERRABLE_CORE_TOOLS = frozenset({
+    # Web research
+    "web_search", "web_extract",
+    # Browser automation
+    "browser_navigate", "browser_snapshot", "browser_click",
+    "browser_type", "browser_scroll", "browser_back",
+    "browser_press", "browser_vision", "browser_console",
+    "browser_cdp", "browser_dialog",
     # Video generation (BFL FLUX 3)
     "bfl_flux3_text_to_video", "bfl_flux3_image_to_video",
     "bfl_flux3_keyframes_to_video", "bfl_flux3_video_continuation",
@@ -274,6 +276,21 @@ _DEFERRABLE_CORE_TOOLS = frozenset({
     "kanban_attach", "kanban_attach_url", "kanban_attachments",
     # Computer use
     "computer_use",
+    # Planning & memory
+    "todo", "memory", "session_search", "clarify",
+    # Code execution & delegation
+    "execute_code", "delegate_task",
+    # Cronjob management
+    "cronjob",
+    # Image generation
+    "image_generate",
+    # Vision & TTS
+    "vision_analyze", "text_to_speech",
+    # Skills list (redundant with skill_search)
+    "skills_list",
+    # Desktop GUI
+    "read_terminal", "close_terminal", "open_preview",
+    "focus_pane", "react_to_message",
 })
 
 
