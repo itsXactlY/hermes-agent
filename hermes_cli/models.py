@@ -4224,6 +4224,11 @@ def normalize_opencode_base_url(
 
     import re as _re
 
+    # Heal stale URLs that already contain the SDK's /chat/completions or
+    # /responses suffix — strip it so the SDK doesn't double-append.
+    # e.g. "https://opencode.ai/zen/v1/chat/completions" → ".../zen/v1"
+    url = _re.sub(r"/(?:chat/completions|responses)$", "", url)
+
     if api_mode == "anthropic_messages":
         return _re.sub(r"/v1$", "", url)
 
