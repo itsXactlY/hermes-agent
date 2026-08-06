@@ -632,7 +632,7 @@ def _compute_tool_definitions(
                 _ESSENTIAL_CORE = frozenset({
                     "terminal", "process",
                     "read_file", "write_file", "patch", "search_files",
-                    "skills_list", "skill_view", "skill_manage",
+                    "skills_list", "skill_view", "skill_manage", "skill_search",
                     "web_search", "web_extract",
                     "browser_navigate", "browser_snapshot", "browser_click",
                     "browser_type", "browser_scroll", "browser_back",

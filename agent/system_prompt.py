@@ -636,7 +636,8 @@ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str
     # Surface context-file truncation warnings through the normal agent status
     # channel so gateway/CLI users see them in chat instead of only in logs.
     for warning in drain_truncation_warnings():
-        agent._emit_status(warning)
+        if hasattr(agent, '_emit_status'):
+            agent._emit_status(warning)
 
     return joined
 

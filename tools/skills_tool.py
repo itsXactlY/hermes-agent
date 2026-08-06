@@ -1961,3 +1961,212 @@ registry.register(
     check_fn=check_skills_requirements,
     emoji="📚",
 )
+
+
+# ---------------------------------------------------------------------------
+# skill_search — BM25-powered progressive disclosure for skills
+# ---------------------------------------------------------------------------
+# When the skills index is truncated by the context budget, this bridge tool
+# lets the model search for relevant skills on demand instead of browsing the
+# full 31.9 KB index. Same pattern as tool_search for MCP tools.
+# ---------------------------------------------------------------------------
+
+import math
+import re as _re
+
+_SKILL_SEARCH_TOKEN_RE = _re.compile(r"[A-Za-z0-9]+")
+
+
+def _skill_tokenize(text: str) -> list:
+    """Tokenize text for BM25 search."""
+    if not text:
+        return []
+    return [t.lower() for t in _SKILL_SEARCH_TOKEN_RE.findall(text)]
+
+
+def _build_skill_catalog() -> list:
+    """Build a searchable catalog of all skills (name + description + category).
+
+    Returns a list of dicts with keys: name, category, description, tokens.
+    Cached in-process to avoid re-scanning on every search call.
+    """
+    from hermes_constants import get_skills_dir
+    from agent.skill_utils import iter_skill_index_files, parse_frontmatter, get_all_skills_dirs
+
+    skills_dir = get_skills_dir()
+    if not skills_dir:
+        return []
+
+    catalog = []
+    seen = set()
+
+    for search_dir in get_all_skills_dirs():
+        if not search_dir.exists():
+            continue
+        for skill_file in iter_skill_index_files(search_dir, "SKILL.md"):
+            try:
+                content = skill_file.read_text(encoding="utf-8").strip()
+                if not content:
+                    continue
+                fm, desc = parse_frontmatter(content)
+                name = fm.get("name") or skill_file.parent.name
+                if name in seen:
+                    continue
+                seen.add(name)
+                category = ""
+                try:
+                    rel = skill_file.relative_to(search_dir)
+                    parts = rel.parts
+                    category = "/".join(parts[:-1]) if len(parts) > 1 else "general"
+                except ValueError:
+                    category = "general"
+                # Build search text: name + description + category
+                search_text = f"{name.replace('-', ' ').replace('_', ' ')} {desc or ''} {category}"
+                catalog.append({
+                    "name": name,
+                    "category": category,
+                    "description": (desc or "")[:200],  # Cap description length
+                    "tokens": _skill_tokenize(search_text),
+                })
+            except Exception:
+                continue
+
+    return catalog
+
+
+# In-process cache for the skill catalog
+_skill_catalog_cache = None
+_skill_catalog_mtime = 0
+
+
+def _get_skill_catalog() -> list:
+    """Get the skill catalog, rebuilding if skills directory changed."""
+    global _skill_catalog_cache, _skill_catalog_mtime
+    from hermes_constants import get_skills_dir
+    skills_dir = get_skills_dir()
+    if not skills_dir:
+        return []
+    try:
+        current_mtime = skills_dir.stat().st_mtime
+    except OSError:
+        current_mtime = 0
+    if _skill_catalog_cache is not None and current_mtime == _skill_catalog_mtime:
+        return _skill_catalog_cache
+    _skill_catalog_cache = _build_skill_catalog()
+    _skill_catalog_mtime = current_mtime
+    return _skill_catalog_cache
+
+
+def _bm25_search_skills(catalog: list, query: str, limit: int = 5) -> list:
+    """BM25 search over the skill catalog."""
+    if not catalog or not query.strip():
+        return []
+    query_tokens = _skill_tokenize(query)
+    if not query_tokens:
+        return []
+
+    # Precompute doc statistics
+    doc_lengths = [len(e["tokens"]) for e in catalog]
+    avg_dl = sum(doc_lengths) / max(len(doc_lengths), 1)
+    doc_freq = {}
+    for e in catalog:
+        seen = set(e["tokens"])
+        for t in seen:
+            doc_freq[t] = doc_freq.get(t, 0) + 1
+    n_docs = len(catalog)
+
+    scored = []
+    for entry in catalog:
+        doc_tokens = entry["tokens"]
+        if not doc_tokens:
+            continue
+        dl = len(doc_tokens)
+        doc_tf = {}
+        for t in doc_tokens:
+            doc_tf[t] = doc_tf.get(t, 0) + 1
+        score = 0.0
+        for q in query_tokens:
+            df = doc_freq.get(q, 0)
+            if df == 0:
+                continue
+            idf = math.log(1 + (n_docs - df + 0.5) / (df + 0.5))
+            tf = doc_tf.get(q, 0)
+            if tf == 0:
+                continue
+            norm = tf * (1.5 + 1) / (tf + 1.5 * (1 - 0.75 + 0.75 * dl / max(avg_dl, 1.0)))
+            score += idf * norm
+        if score > 0:
+            scored.append((score, entry))
+
+    scored.sort(key=lambda x: -x[0])
+    return [e for _, e in scored[:limit]]
+
+
+def skill_search_handler(args: dict, **kw) -> str:
+    """Search skills by keyword. Returns matching skills with name + description.
+
+    Use this when the skills index is truncated and you need to find relevant
+    skills. Follow up with skill_view(name) to load the full content.
+    """
+    query = args.get("query", "").strip()
+    limit = min(int(args.get("limit", 5)), 20)
+    if not query:
+        return "Error: query is required"
+
+    catalog = _get_skill_catalog()
+    if not catalog:
+        return "No skills found in the catalog."
+
+    results = _bm25_search_skills(catalog, query, limit=limit)
+    if not results:
+        # Fallback: substring match
+        query_lower = query.lower()
+        results = [
+            e for e in catalog
+            if query_lower in e["name"].lower() or query_lower in (e["description"] or "").lower()
+        ][:limit]
+
+    if not results:
+        return f"No skills matching '{query}' found. Try different keywords or use skills_list to browse categories."
+
+    lines = [f"Found {len(results)} skill(s) matching '{query}':\n"]
+    for e in results:
+        cat = f" [{e['category']}]" if e["category"] and e["category"] != "general" else ""
+        desc = f" — {e['description'][:120]}" if e["description"] else ""
+        lines.append(f"  - {e['name']}{cat}{desc}")
+    lines.append(f"\nUse skill_view(name) to load the full content of any skill.")
+    return "\n".join(lines)
+
+
+SKILL_SEARCH_SCHEMA = {
+    "name": "skill_search",
+    "description": (
+        "Search skills by keyword when the skills index is truncated. "
+        "Returns matching skill names with descriptions. Follow up with "
+        "skill_view(name) to load the full content. Use this instead of "
+        "browsing the full skills list when you need to find relevant skills."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Keywords describing the skill you need (e.g. 'dayz debugging', 'cloudflare deploy', 'image generation').",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of results to return. Default 5, max 20.",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+registry.register(
+    name="skill_search",
+    toolset="skills",
+    schema=SKILL_SEARCH_SCHEMA,
+    handler=skill_search_handler,
+    check_fn=check_skills_requirements,
+    emoji="🔍",
+)
