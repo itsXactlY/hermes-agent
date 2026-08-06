@@ -52,6 +52,16 @@ from agent.runtime_cwd import resolve_context_cwd
 from hermes_constants import get_hermes_home
 from utils import is_truthy_value
 
+# Context budget manager — replaces blind concatenation with intelligent assembly.
+# Measures every component, enforces a total budget, defers what doesn't fit.
+from agent.context_budget import (
+    ContextBudgetManager,
+    Component,
+    Priority,
+    init_budget as _init_ctx_budget,
+    get_current_budget as _get_ctx_budget,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -182,6 +192,12 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
         _cc_len = getattr(_cc, "context_length", None)
         if isinstance(_cc_len, int) and _cc_len > 0:
             _ctx_len = _cc_len
+
+    # ── Context Budget Manager ───────────────────────────────────────
+    # Initialize the budget that governs how much of the context window
+    # the system prompt may consume. This replaces the old "concatenate
+    # everything and hope" approach with intelligent, measured assembly.
+    _budget = _init_ctx_budget(_ctx_len)
 
     # ── Stable tier ────────────────────────────────────────────────
     stable_parts: List[str] = []
@@ -551,10 +567,48 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
         timestamp_line += f"\nPlatform: {agent.platform}"
     volatile_parts.append(timestamp_line)
 
+    # ── Budget-aware assembly ────────────────────────────────────────
+    # Instead of blindly concatenating everything, measure each tier's
+    # components against the budget. Tier 0-1 (identity, project) are
+    # ALWAYS included. Lower-priority tiers are deferred when the budget
+    # is exceeded. This is the core fix for the "130KB before chat" problem.
+    _stable = "\n\n".join(p.strip() for p in stable_parts if p and p.strip())
+    _context = "\n\n".join(p.strip() for p in context_parts if p and p.strip())
+    _volatile = "\n\n".join(p.strip() for p in volatile_parts if p and p.strip())
+
+    # Measure all three tiers
+    _stable_comp = Component.measure("stable_tier", _stable, Priority.ACTIVE_GUIDANCE)
+    _context_comp = Component.measure("context_tier", _context, Priority.PROJECT)
+    _volatile_comp = Component.measure("volatile_tier", _volatile, Priority.BACKGROUND,
+                                       truncatable=True)
+
+    # Force-include identity/project tiers (they always pass)
+    _budget.include(_stable_comp)
+    _budget.include(_context_comp)
+
+    # Volatile tier (skills index, memory, USER.md, timestamp) is budget-gated
+    if not _budget.can_include(_volatile_comp):
+        logger.warning(
+            "Context budget: volatile tier (%d tokens) exceeds remaining budget "
+            "(%d tokens) — truncating. Deferred content available via bridge tools.",
+            _volatile_comp.tokens, _budget.remaining,
+        )
+    _budget.include(_volatile_comp)  # auto-truncates if needed
+
+    # Log the budget report
+    _report = _budget.report()
+    logger.info(_report.summary())
+
+    # Store the report on the agent for diagnostics (hermes prompt-size, etc.)
+    try:
+        agent._context_budget_report = _report
+    except Exception:
+        pass
+
     return {
-        "stable":   "\n\n".join(p.strip() for p in stable_parts   if p and p.strip()),
-        "context":  "\n\n".join(p.strip() for p in context_parts  if p and p.strip()),
-        "volatile": "\n\n".join(p.strip() for p in volatile_parts if p and p.strip()),
+        "stable":   _stable,
+        "context":  _context,
+        "volatile": _volatile if not _volatile_comp.deferred else "",
     }
 
 

@@ -1424,6 +1424,16 @@ def init_agent(
     # Get available tools with filtering. Capture the registry generation this
     # snapshot is derived from FIRST, so a later concurrent refresh can tell
     # whether it holds a newer or staler view (see refresh_agent_mcp_tools).
+    #
+    # Context budget: initialize BEFORE tool loading so the core tool deferral
+    # logic can check the budget and defer non-essential tools.
+    try:
+        _cc = getattr(agent, "context_compressor", None)
+        _ctx_len = getattr(_cc, "context_length", None) if _cc else None
+        from agent.context_budget import init_budget as _init_ctx_budget
+        _init_ctx_budget(_ctx_len if isinstance(_ctx_len, int) and _ctx_len > 0 else None)
+    except Exception:
+        pass  # Budget init must never block agent startup
     try:
         from tools.registry import registry as _snapshot_registry
         agent._tool_snapshot_generation = _snapshot_registry._generation

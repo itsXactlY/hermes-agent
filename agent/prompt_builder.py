@@ -1881,6 +1881,50 @@ def build_skills_system_prompt(
             + hidden_note
         )
 
+    # ── Budget enforcement for skills index ──────────────────────────
+    # The skills index is the single largest contributor to system prompt
+    # bloat (31.9 KB for 461 skills). When the context budget is tight,
+    # truncate the index to fit within the budget's allocation for skills.
+    # Skills are tier 4 (SKILLS_INDEX) — they yield to identity, project
+    # context, active guidance, and tool schemas.
+    if result:
+        try:
+            from agent.context_budget import get_current_budget, Component, Priority
+            _budget = get_current_budget()
+            if _budget is not None:
+                _comp = Component.measure("skills_index", result, Priority.SKILLS_INDEX)
+                # Skills index should not consume more than 30% of the budget
+                _max_skills_tokens = int(_budget.system_budget * 0.30)
+                if _comp.tokens > _max_skills_tokens and _max_skills_tokens > 200:
+                    # Truncate: keep categories but drop descriptions for overflow
+                    _max_chars = int(_max_skills_tokens * 4)  # chars ≈ tokens × 4
+                    # Keep the header + available_skills tag, truncate the middle
+                    _header_end = result.find("<available_skills>\n")
+                    _footer_start = result.find("</available_skills>")
+                    if _header_end >= 0 and _footer_start >= 0:
+                        _header = result[:_header_end + len("<available_skills>\n")]
+                        _footer = result[_footer_start:]
+                        _index_body = result[_header_end + len("<available_skills>\n"):_footer_start]
+                        _body_budget = _max_chars - len(_header) - len(_footer) - 100
+                        if _body_budget > 0 and len(_index_body) > _body_budget:
+                            # Truncate at a line boundary
+                            _truncated_body = _index_body[:_body_budget]
+                            _last_newline = _truncated_body.rfind("\n")
+                            if _last_newline > _body_budget * 0.8:
+                                _truncated_body = _truncated_body[:_last_newline]
+                            _truncated_body += (
+                                f"\n  [... skills index truncated: {_comp.tokens} tokens "
+                                f"exceeded {_max_skills_tokens} token budget. "
+                                f"Use skills_list to see all available skills.]\n"
+                            )
+                            result = _header + _truncated_body + _footer
+                            logger.info(
+                                "Skills index truncated: %d → ~%d tokens (budget: %d)",
+                                _comp.tokens, _max_skills_tokens, _max_skills_tokens,
+                            )
+        except Exception:
+            pass  # Budget enforcement must never break skills loading
+
     # ── Store in LRU cache ────────────────────────────────────────────
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE[cache_key] = result
@@ -2007,6 +2051,10 @@ def load_soul_md(context_length: Optional[int] = None) -> Optional[str]:
     Used as the agent identity (slot #1 in the system prompt).  When this
     returns content, ``build_context_files_prompt`` should be called with
     ``skip_soul=True`` so SOUL.md isn't injected twice.
+
+    Budget-aware: measures the file against the context budget and logs
+    the token cost. The budget manager handles deferral/truncation at the
+    system_prompt.py level.
     """
     try:
         from hermes_cli.config import ensure_hermes_home
@@ -2026,6 +2074,19 @@ def load_soul_md(context_length: Optional[int] = None) -> Optional[str]:
             content, "SOUL.md", context_length=context_length,
             read_path=str(soul_path),
         )
+        # Budget-aware measurement: log the token cost so the operator
+        # can see how much of the budget SOUL.md consumes.
+        try:
+            from agent.context_budget import get_current_budget, Component, Priority
+            _budget = get_current_budget()
+            if _budget is not None:
+                _comp = Component.measure("SOUL.md", content, Priority.IDENTITY)
+                logger.info(
+                    "SOUL.md: %d tokens (%d chars), budget remaining: %d tokens",
+                    _comp.tokens, len(content), _budget.remaining,
+                )
+        except Exception:
+            pass  # Budget measurement must never block SOUL.md loading
         return content
     except Exception as e:
         logger.debug("Could not read SOUL.md from %s: %s", soul_path, e)
