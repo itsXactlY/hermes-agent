@@ -204,14 +204,27 @@ def _core_tool_names() -> frozenset[str]:
 def is_deferrable_tool_name(name: str) -> bool:
     """Return True if a tool with this name is *eligible* for deferral.
 
-    A tool is deferrable iff it is registered with an MCP toolset prefix
-    OR it is not in ``_HERMES_CORE_TOOLS``. Core tools are never deferred
-    even when their toolset is technically plugin-provided (this protects
-    against accidental shadowing).
+    A tool is deferrable iff:
+    1. It is registered with an MCP toolset prefix, OR
+    2. It is a non-essential core tool (domain-specific, not needed every session), OR
+    3. It is not in ``_HERMES_CORE_TOOLS`` (plugin tool).
+
+    Essential core tools (file ops, terminal, skills, web, browser basics)
+    are NEVER deferred. Non-essential core tools (video generation, smart
+    home, kanban coordination) ARE deferrable — they stay registered and
+    callable via the tool_search bridge, but their schemas don't consume
+    space in the system prompt.
     """
     if name in BRIDGE_TOOL_NAMES:
         return False
+    if name in _ESSENTIAL_CORE_TOOLS:
+        return False
+    # Non-essential core tools are deferrable (video gen, HA, kanban, etc.)
+    if name in _DEFERRABLE_CORE_TOOLS:
+        return True
     if name in _core_tool_names():
+        # It's a core tool but not in either explicit set — keep it visible
+        # to be safe (unknown core tool = probably essential).
         return False
     # Check registry toolset for MCP prefix.
     try:
@@ -225,6 +238,43 @@ def is_deferrable_tool_name(name: str) -> bool:
         return True
     except Exception:
         return False
+
+
+# Core tools that are essential for any session — NEVER deferred.
+_ESSENTIAL_CORE_TOOLS = frozenset({
+    "terminal", "process",
+    "read_file", "write_file", "patch", "search_files",
+    "skills_list", "skill_view", "skill_manage", "skill_search",
+    "web_search", "web_extract",
+    "browser_navigate", "browser_snapshot", "browser_click",
+    "browser_type", "browser_scroll", "browser_back",
+    "browser_press", "browser_vision", "browser_console",
+    "memory", "session_search", "clarify",
+    "todo", "execute_code", "delegate_task", "cronjob",
+    "vision_analyze", "text_to_speech",
+    "read_terminal", "close_terminal", "open_preview",
+    "focus_pane", "react_to_message",
+    "image_generate",
+})
+
+# Core tools that are domain-specific — silently waiting behind the
+# tool_search bridge. Registered and callable, but schemas not in the
+# system prompt. The model discovers them via tool_search when needed.
+_DEFERRABLE_CORE_TOOLS = frozenset({
+    # Video generation (BFL FLUX 3)
+    "bfl_flux3_text_to_video", "bfl_flux3_image_to_video",
+    "bfl_flux3_keyframes_to_video", "bfl_flux3_video_continuation",
+    "bfl_flux3_get_result", "bfl_flux3_prompting_guide",
+    # Smart home (Home Assistant)
+    "ha_list_entities", "ha_get_state", "ha_list_services", "ha_call_service",
+    # Multi-agent coordination (Kanban)
+    "kanban_show", "kanban_list", "kanban_complete",
+    "kanban_block", "kanban_heartbeat", "kanban_comment",
+    "kanban_create", "kanban_link", "kanban_unblock",
+    "kanban_attach", "kanban_attach_url", "kanban_attachments",
+    # Computer use
+    "computer_use",
+})
 
 
 def classify_tools(tool_defs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:

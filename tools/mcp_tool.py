@@ -4648,10 +4648,10 @@ def _load_mcp_config() -> Dict[str, dict]:
     ``${ENV_VAR}`` placeholders in string values are resolved from
     ``os.environ`` (which includes ``~/.hermes/.env`` loaded at startup).
 
-    Per-session filtering: set ``HERMES_MCP_DISABLE=server1,server2`` to
-    skip specific MCP servers for this session only. Useful for disabling
-    domain-specific servers (e.g. ac-infinity) when they're irrelevant to
-    the current task. Does not modify config.yaml.
+    Note: MCP tools are automatically deferred behind the tool_search bridge
+    when the context budget is tight. They stay registered and callable —
+    their schemas just don't consume space in the system prompt. Use
+    tool_search to discover them on demand.
     """
     try:
         from hermes_cli.config import load_config
@@ -4670,21 +4670,8 @@ def _load_mcp_config() -> Dict[str, dict]:
         except Exception:
             pass
 
-        # Per-session MCP server filtering via environment variable.
-        # HERMES_MCP_DISABLE takes a comma-separated list of server names
-        # to skip. This is the fix for "AC Infinity's 30+ grow-controller
-        # tools injected in every session even when irrelevant."
-        _disabled_mcp: set = set()
-        _disable_env = os.environ.get("HERMES_MCP_DISABLE", "").strip()
-        if _disable_env:
-            _disabled_mcp = {n.strip().lower() for n in _disable_env.split(",") if n.strip()}
-            logger.info("MCP per-session disable: skipping servers: %s", _disabled_mcp)
-
         safe_servers: Dict[str, dict] = {}
         for name, cfg in _filter_suspicious_mcp_servers(servers).items():
-            if name.lower() in _disabled_mcp:
-                logger.debug("MCP server '%s' disabled by HERMES_MCP_DISABLE", name)
-                continue
             interpolated = _interpolate_env_vars(cfg)
             if isinstance(interpolated, dict):
                 _warn_hidden_whitespace(name, interpolated)
