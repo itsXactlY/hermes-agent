@@ -1413,6 +1413,18 @@ def run_conversation(
         )
 
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
+        # ── On-the-fly reasoning gauge (fork: context-budget-manager) ──
+        # Re-evaluate task intensity before EVERY API call: iteration 1
+        # scores the user instruction alone, later iterations add tool
+        # density/errors. Auto mode is off unless the surface enabled it
+        # (CLI: agent.reasoning_auto from config). Updates
+        # agent.reasoning_config in place — the request builder reads it
+        # per call, so the next call uses the new level immediately.
+        try:
+            from agent.task_intensity import adjust_agent_reasoning
+            adjust_agent_reasoning(agent, messages)
+        except Exception:
+            pass  # the gauge must never break the conversation loop
         _redirect_text = agent._drain_pending_redirect()
         if _redirect_text:
             _apply_active_turn_redirect(agent, messages, _redirect_text)

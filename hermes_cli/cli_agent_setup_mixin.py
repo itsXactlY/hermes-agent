@@ -528,6 +528,23 @@ class CLIAgentSetupMixin:
             # forever — so memory shutdown never ran on /exit (#49287).
             import cli as _cli
             _cli._active_agent_ref = self.agent
+            # ── Task-intensity gauge (fork: context-budget-manager) ──
+            # reasoning_auto: the conversation loop re-estimates the
+            # reasoning effort before every API call and starts at the
+            # floor (default low). reasoning_floor: minimum gauge level.
+            # Both are per-session runtime flags; /reasoning auto|off and
+            # /reasoning <level> toggle reasoning_auto on the live agent.
+            try:
+                from hermes_cli.config import load_config as _load_config
+                _agent_cfg = (_load_config() or {}).get("agent") or {}
+            except Exception:
+                _agent_cfg = {}
+            self.agent.reasoning_auto = bool(
+                _agent_cfg.get("reasoning_auto", True)
+            )
+            self.agent.reasoning_floor = str(
+                _agent_cfg.get("reasoning_floor") or "low"
+            ).strip().lower() or "low"
             # Route agent status output through prompt_toolkit so ANSI escape
             # sequences aren't garbled by patch_stdout's StdoutProxy (#2262).
             self.agent._print_fn = _cprint

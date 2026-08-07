@@ -3175,6 +3175,7 @@ class CLICommandsMixin:
 
         Usage:
             /reasoning              Show current effort level and display state
+            /reasoning auto         Auto: gauge picks the level per task (starts low, escalates on task weight)
             /reasoning <level>      Set effort for this session only (none, minimal, low, medium, high, xhigh, max, ultra)
             /reasoning <level> --global  Persist reasoning effort to config.yaml
             /reasoning show|on      Show model thinking/reasoning in output
@@ -3196,9 +3197,11 @@ class CLICommandsMixin:
                 level = rc.get("effort", "medium")
             display_state = "on ✓" if self.show_reasoning else "off"
             full_state = "full" if getattr(self, "reasoning_full", False) else "clamped to 10 lines"
+            auto_state = "on (task gauge)" if getattr(self, "reasoning_auto", False) else "off (manual)"
             _cprint(f"  {_ACCENT}Reasoning effort:  {level}{_RST}")
+            _cprint(f"  {_ACCENT}Reasoning auto:    {auto_state}{_RST}")
             _cprint(f"  {_ACCENT}Reasoning display: {display_state} ({full_state}){_RST}")
-            _cprint(f"  {_DIM}Usage: /reasoning <none|minimal|low|medium|high|xhigh|max|ultra|show|hide|full|clamp> [--global]{_RST}")
+            _cprint(f"  {_DIM}Usage: /reasoning <auto|none|minimal|low|medium|high|xhigh|max|ultra|show|hide|full|clamp> [--global]{_RST}")
             return
 
         arg = parts[1].strip().lower()
@@ -3245,14 +3248,33 @@ class CLICommandsMixin:
             _cprint(f"  {_ACCENT}✓ Reasoning display: CLAMPED to 10 lines (saved){_RST}")
             return
 
+        # Auto mode — task-intensity gauge decides per turn (fork feature)
+        if arg == "auto":
+            self.reasoning_auto = True
+            if self.agent:
+                self.agent.reasoning_auto = True
+            _cprint(
+                f"  {_ACCENT}✓ Reasoning auto: ON{_RST} — the task gauge picks the "
+                f"effort per task (starts low, escalates on task weight)."
+            )
+            _cprint(
+                f"  {_DIM}  Use /reasoning <level> at any time to take manual control.{_RST}"
+            )
+            return
+
         # Effort level change
         parsed = _parse_reasoning_config(arg)
         if parsed is None:
             _cprint(f"  {_DIM}(._.) Unknown argument: {arg}{_RST}")
-            _cprint(f"  {_DIM}Valid levels: none, minimal, low, medium, high, xhigh, max, ultra{_RST}")
+            _cprint(f"  {_DIM}Valid levels: auto, none, minimal, low, medium, high, xhigh, max, ultra{_RST}")
             _cprint(f"  {_DIM}Display:      show, hide{_RST}")
             _cprint(f"  {_DIM}Scope:        session-scoped by default, --global to persist{_RST}")
             return
+
+        # Manual level → auto gauge off (session-scoped).
+        self.reasoning_auto = False
+        if self.agent:
+            self.agent.reasoning_auto = False
 
         self.reasoning_config = parsed
         self.agent = None  # Force agent re-init with new reasoning config
