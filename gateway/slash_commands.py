@@ -3397,6 +3397,18 @@ class GatewaySlashCommandsMixin:
             self._evict_cached_agent(session_key)
             return t("gateway.reasoning.reset_done")
 
+        if value == "auto":
+            # Fork feature: the task-intensity gauge (agent/task_intensity.py)
+            # is wired into the CLI agent loop only. Gateway sessions resolve
+            # reasoning per-session/per-model from config; give an honest
+            # answer instead of "unknown argument".
+            return (
+                "Auto reasoning (task gauge) is a CLI-side feature in this "
+                "fork. On gateway platforms set the level explicitly, e.g. "
+                "/reasoning low — or enable the gauge globally by running "
+                "the CLI with agent.reasoning_auto: true in config.yaml."
+            )
+
         parsed = parse_reasoning_effort(value)
         if parsed is None:
             return t("gateway.reasoning.unknown_arg", arg=value)

@@ -70,6 +70,23 @@ class TestReasoningCommand:
         assert gateway_run.GatewayRunner._parse_reasoning_command_args("high --global") == ("high", True)
         assert gateway_run.GatewayRunner._parse_reasoning_command_args("—global xhigh") == ("xhigh", True)
 
+    def test_apply_reasoning_selection_auto_returns_guidance(self):
+        """'auto' is a CLI-side fork feature — gateway must answer clearly,
+        not with 'unknown argument'."""
+        runner = _make_runner()
+        reply = gateway_run.GatewayRunner._apply_reasoning_selection(
+            runner, "sess-1", "telegram", "auto"
+        )
+        assert "CLI-side feature" in reply
+        assert "unknown" not in reply.lower()
+
+    def test_apply_reasoning_selection_auto_with_global_flag(self):
+        runner = _make_runner()
+        reply = gateway_run.GatewayRunner._apply_reasoning_selection(
+            runner, "sess-1", "telegram", "auto", persist_global=True
+        )
+        assert "CLI-side feature" in reply
+
     @pytest.mark.asyncio
     async def test_reasoning_command_reloads_current_state_from_config(self, tmp_path, monkeypatch):
         hermes_home = tmp_path / "hermes"
