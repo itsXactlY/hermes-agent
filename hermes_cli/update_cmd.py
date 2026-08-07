@@ -3561,6 +3561,36 @@ def _normalize_managed_eol(git_cmd, repo_root):
         # Never let line-ending cleanup block an update.
         pass
 
+def _restore_original_branch(git_cmd: list[str], cwd, original_branch: str, update_branch: str) -> None:
+    """Switch back to the branch the user was on before the update moved HEAD.
+
+    ``hermes update`` temporarily checks out the update target (main). Without
+    the switch-back, fork feature-branch installs silently end up running
+    upstream main after every update — all local rework commits vanish from
+    the running runtime with no warning (verified 2026-08-07: reflog showed
+    'checkout: moving from context-budget-manager to main' after a plain
+    `hermes update`; the return-switch only existed in the no-commits path).
+    """
+    if not original_branch or original_branch in {"HEAD", update_branch}:
+        return
+    try:
+        result = subprocess.run(
+            git_cmd + ["checkout", original_branch],
+            cwd=cwd,
+            capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except Exception:
+        result = None
+    if result is not None and result.returncode == 0:
+        print(f"  ✓ Switched back to branch '{original_branch}'")
+    else:
+        print(
+            f"  ⚠ Could not switch back to branch '{original_branch}' — run manually: "
+            f"git checkout {original_branch}"
+        )
+
+
 def _cmd_update_impl(args, gateway_mode: bool):
     """Body of ``cmd_update`` — kept separate so the wrapper can always
     restore stdio even on ``sys.exit``."""
@@ -3859,14 +3889,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     prompt_user=prompt_for_restore,
                     input_fn=gw_input_fn,
                 )
-            if current_branch not in {branch, "HEAD"}:
-                subprocess.run(
-                    git_cmd + ["checkout", current_branch],
-                    cwd=_m().PROJECT_ROOT,
-                    capture_output=True,
-                    text=True, encoding="utf-8", errors="replace",
-                    check=False,
-                )
+            _restore_original_branch(git_cmd, _m().PROJECT_ROOT, current_branch, branch)
 
             # "No new commits" does not mean the managed interpreter is safe.
             # uv can retain the same CPython patch while python-build-standalone
@@ -3988,6 +4011,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     print(
                         f"  Try manually: git fetch origin && git reset --hard origin/{branch}"
                     )
+                    _restore_original_branch(git_cmd, _m().PROJECT_ROOT, current_branch, branch)
                     sys.exit(1)
 
             # Post-pull syntax guard: validate critical-path files actually
@@ -4029,6 +4053,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     print()
                     print("  Could not capture pre-pull SHA — recover manually with:")
                     print(f"    cd {_m().PROJECT_ROOT} && git reflog && git reset --hard <prev-sha>")
+                _restore_original_branch(git_cmd, _m().PROJECT_ROOT, current_branch, branch)
                 sys.exit(1)
 
             update_succeeded = True
@@ -4603,6 +4628,11 @@ def _cmd_update_impl(args, gateway_mode: bool):
             print("  be in a mixed state until the Node deps are rebuilt.")
         else:
             _print_update_completion("✓ Update complete!")
+
+        # Fork-safety: switch back to the branch the update moved away from
+        # (checked out `main` above). Without this a feature-branch install
+        # silently keeps running upstream main, dropping fork rework commits.
+        _restore_original_branch(git_cmd, _m().PROJECT_ROOT, current_branch, branch)
 
         # Search-index optimization notice (v23). Existing installs keep their
         # working search index untouched on update; the compact v23 layout —
